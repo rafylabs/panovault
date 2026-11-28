@@ -19,8 +19,20 @@ class MangaReaderScreen extends ConsumerStatefulWidget {
 }
 
 class _MangaReaderScreenState extends ConsumerState<MangaReaderScreen> {
+  static const double _minZoom = 1.0;
+  static const double _maxZoom = 3.0;
+  static const double _zoomStep = 0.5;
+
   bool _showHud = true;
   late ExtendedPageController _pageController;
+  final _pageGestureKeys = <int, GlobalKey<ExtendedImageGestureState>>{};
+  final _webtoonTransform = TransformationController();
+  final _zoomScale = ValueNotifier<double>(_minZoom);
+  final _webtoonPointers = <int, Offset>{};
+  double? _webtoonPinchStartDistance;
+  double _webtoonPinchStartScale = _minZoom;
+  Offset? _webtoonPinchFocalPoint;
+  Offset? _doubleTapPosition;
   final ItemScrollController _itemScrollController = ItemScrollController();
   final ScrollOffsetController _scrollOffsetController = ScrollOffsetController();
   final ItemPositionsListener _itemPositionsListener = ItemPositionsListener.create();
@@ -31,6 +43,7 @@ class _MangaReaderScreenState extends ConsumerState<MangaReaderScreen> {
     super.initState();
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
     _pageController = ExtendedPageController(initialPage: widget.args.initialPage);
+    _webtoonTransform.addListener(_onWebtoonZoomChanged);
 
     _itemPositionsListener.itemPositions.addListener(_onWebtoonPositionChanged);
   }
@@ -102,6 +115,8 @@ class _MangaReaderScreenState extends ConsumerState<MangaReaderScreen> {
     _itemPositionsListener.itemPositions.removeListener(_onWebtoonPositionChanged);
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
     _pageController.dispose();
+    _webtoonTransform.dispose();
+    _zoomScale.dispose();
     super.dispose();
   }
 
@@ -138,9 +153,195 @@ class _MangaReaderScreenState extends ConsumerState<MangaReaderScreen> {
     });
   }
 
+  void _onWebtoonZoomChanged() {
+    _zoomScale.value = _webtoonTransform.value.getMaxScaleOnAxis().clamp(
+      _minZoom,
+      _maxZoom,
+    );
+  }
+
+  void _setWebtoonZoom(double scale, {Offset? focalPoint}) {
+    if (scale == _minZoom) {
+      _webtoonTransform.value = Matrix4.identity();
+      return;
+    }
+    final focal = focalPoint ?? MediaQuery.sizeOf(context).center(Offset.zero);
+    final transform = _webtoonTransform.value;
+    final ratio = scale / transform.getMaxScaleOnAxis();
+    _webtoonTransform.value = Matrix4.diagonal3Values(scale, scale, 1.0)
+      ..setTranslationRaw(
+        (focal.dx - (focal.dx - transform.entry(0, 3)) * ratio)
+            .clamp(MediaQuery.sizeOf(context).width * (1 - scale), 0.0),
+        0.0,
+        0.0,
+      );
+  }
+
+  void _onWebtoonPointerDown(PointerDownEvent event) {
+    _webtoonPointers[event.pointer] = event.localPosition;
+    if (_webtoonPointers.length == 2) {
+      final points = _webtoonPointers.values.toList();
+      _webtoonPinchStartDistance = (points[0] - points[1]).distance;
+      _webtoonPinchStartScale = _webtoonTransform.value.getMaxScaleOnAxis();
+      _webtoonPinchFocalPoint = Offset(
+        (points[0].dx + points[1].dx) / 2,
+        (points[0].dy + points[1].dy) / 2,
+      );
+    }
+  }
+
+  void _onWebtoonPointerMove(PointerMoveEvent event) {
+    if (!_webtoonPointers.containsKey(event.pointer)) return;
+    _webtoonPointers[event.pointer] = event.localPosition;
+    if (_webtoonPointers.length < 2 ||
+        _webtoonPinchStartDistance == null ||
+        _webtoonPinchStartDistance! <= 0) {
+      return;
+    }
+
+    final points = _webtoonPointers.values.toList();
+    final distance = (points[0] - points[1]).distance;
+    final scale =
+        (_webtoonPinchStartScale * distance / _webtoonPinchStartDistance!)
+            .clamp(_minZoom, _maxZoom);
+    _setWebtoonZoom(scale, focalPoint: _webtoonPinchFocalPoint);
+  }
+
+  void _onWebtoonPointerEnd(PointerEvent event) {
+    _webtoonPointers.remove(event.pointer);
+    if (_webtoonPointers.length < 2) {
+      _webtoonPinchStartDistance = null;
+      _webtoonPinchFocalPoint = null;
+    }
+  }
+
+  void _setPageZoom(
+    ExtendedImageGestureState state,
+    double scale, {
+    Offset? focalPoint,
+  }) {
+    if (scale == _minZoom) {
+      state.reset();
+    } else {
+      state.handleDoubleTap(
+        scale: scale,
+        doubleTapPosition:
+            focalPoint ?? state.context.size!.center(Offset.zero),
+      );
+    }
+    _zoomScale.value = scale;
+  }
+
+  void _changeZoom(double delta) {
+    final scale = (_zoomScale.value + delta).clamp(_minZoom, _maxZoom);
+    if (ref.read(readerModeProvider) == ReaderMode.webtoon) {
+      _setWebtoonZoom(scale);
+    } else {
+      final index = _pageController.hasClients
+          ? _pageController.page?.round()
+          : null;
+      final state = _pageGestureKeys[index]?.currentState;
+      if (state != null) _setPageZoom(state, scale);
+    }
+  }
+
+  void _resetZoom() {
+    for (final key in _pageGestureKeys.values) {
+      key.currentState?.reset();
+    }
+    _webtoonTransform.value = Matrix4.identity();
+    _zoomScale.value = _minZoom;
+  }
+
+  void _onPageDoubleTap(ExtendedImageGestureState state) {
+    final scale = state.gestureDetails?.totalScale ?? _minZoom;
+    _setPageZoom(
+      state,
+      scale > _minZoom ? _minZoom : 2.0,
+      focalPoint: state.pointerDownPosition,
+    );
+  }
+
+  GestureConfig _pageGestureConfig(int? pageIndex) {
+    return GestureConfig(
+      minScale: _minZoom,
+      animationMinScale: 0.8,
+      maxScale: _maxZoom,
+      animationMaxScale: 3.5,
+      speed: 1.0,
+      inertialSpeed: 100.0,
+      initialScale: _minZoom,
+      inPageView: pageIndex != null,
+      gestureDetailsIsChanged: (details) {
+        if (mounted &&
+            pageIndex != null &&
+            pageIndex == ref.read(readerProvider(widget.args)).currentPage) {
+          _zoomScale.value = (details?.totalScale ?? _minZoom).clamp(
+            _minZoom,
+            _maxZoom,
+          );
+        }
+      },
+    );
+  }
+
+  Widget _buildZoomControls() {
+    return ValueListenableBuilder<double>(
+      valueListenable: _zoomScale,
+      builder: (context, scale, child) {
+        return Row(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            IconButton(
+              tooltip: 'Zoom out',
+              icon: const Icon(Icons.zoom_out),
+              color: Colors.white,
+              disabledColor: Colors.white24,
+              onPressed: scale > _minZoom
+                  ? () => _changeZoom(-_zoomStep)
+                  : null,
+            ),
+            SizedBox(
+              width: 56,
+              child: Text(
+                '${scale.toStringAsFixed(1)}x',
+                textAlign: TextAlign.center,
+                style: const TextStyle(color: Colors.white, fontSize: 12),
+              ),
+            ),
+            IconButton(
+              tooltip: 'Zoom in',
+              icon: const Icon(Icons.zoom_in),
+              color: Colors.white,
+              disabledColor: Colors.white24,
+              onPressed: scale < _maxZoom ? () => _changeZoom(_zoomStep) : null,
+            ),
+            IconButton(
+              tooltip: 'Reset zoom',
+              icon: const Icon(Icons.fit_screen),
+              color: Colors.white,
+              disabledColor: Colors.white24,
+              onPressed: scale > _minZoom ? _resetZoom : null,
+            ),
+          ],
+        );
+      },
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
+    ref.listen<ReaderMode>(readerModeProvider, (prev, next) {
+      if (prev != next) _resetZoom();
+    });
     ref.listen<ReaderState>(readerProvider(widget.args), (prev, next) {
+      if (next.isLoading && prev?.isLoading != true) {
+        _resetZoom();
+        _pageGestureKeys.clear();
+      } else if (ref.read(readerModeProvider) != ReaderMode.webtoon &&
+          prev?.currentPage != next.currentPage) {
+        _resetZoom();
+      }
       if (next.prependedCount != null && next.prependedCount! > 0) {
         final count = next.prependedCount!;
         WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -235,6 +436,15 @@ class _MangaReaderScreenState extends ConsumerState<MangaReaderScreen> {
             // 1. READER VIEW CANVAS
             GestureDetector(
               onTap: _toggleHud,
+              onDoubleTapDown: readerMode == ReaderMode.webtoon
+                  ? (details) => _doubleTapPosition = details.localPosition
+                  : null,
+              onDoubleTap: readerMode == ReaderMode.webtoon
+                  ? () => _setWebtoonZoom(
+                      _zoomScale.value > _minZoom ? _minZoom : 2.0,
+                      focalPoint: _doubleTapPosition,
+                    )
+                  : null,
               behavior: HitTestBehavior.opaque,
               child: readerMode == ReaderMode.webtoon
                   ? _buildWebtoonView(readerState, readerNotifier, parser?.headers)
@@ -328,7 +538,7 @@ class _MangaReaderScreenState extends ConsumerState<MangaReaderScreen> {
             // 3. BOTTOM HUD (Scrubber & Page info & Prev/Next controls)
             AnimatedPositioned(
               duration: const Duration(milliseconds: 200),
-              bottom: _showHud ? 0 : -140,
+              bottom: _showHud ? 0 : -220,
               left: 0,
               right: 0,
               child: Container(
@@ -351,6 +561,7 @@ class _MangaReaderScreenState extends ConsumerState<MangaReaderScreen> {
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
                   children: [
+                    _buildZoomControls(),
                     // Chapter navigation controls: Prev Ch | Title | Next Ch
                     Row(
                       mainAxisAlignment: MainAxisAlignment.spaceBetween,
@@ -472,26 +683,24 @@ class _MangaReaderScreenState extends ConsumerState<MangaReaderScreen> {
     MangaPage page,
     Map<String, String>? headers, {
     bool inPageView = false,
+    int? pageIndex,
   }) {
     final isLocal = !page.url.startsWith('http');
+    final gestureKey = inPageView
+        ? _pageGestureKeys.putIfAbsent(
+            pageIndex!,
+            () => GlobalKey<ExtendedImageGestureState>(),
+          )
+        : null;
 
     if (isLocal) {
       return ExtendedImage.file(
         File(page.url),
         fit: BoxFit.contain,
-        mode: ExtendedImageMode.gesture,
-        initGestureConfigHandler: (state) {
-          return GestureConfig(
-            minScale: 1.0,
-            animationMinScale: 0.8,
-            maxScale: 3.0,
-            animationMaxScale: 3.5,
-            speed: 1.0,
-            inertialSpeed: 100.0,
-            initialScale: 1.0,
-            inPageView: inPageView,
-          );
-        },
+        mode: inPageView ? ExtendedImageMode.gesture : ExtendedImageMode.none,
+        extendedImageGestureKey: gestureKey,
+        onDoubleTap: inPageView ? _onPageDoubleTap : null,
+        initGestureConfigHandler: (state) => _pageGestureConfig(pageIndex),
         loadStateChanged: (state) {
           if (state.extendedImageLoadState == LoadState.loading) {
             return inPageView
@@ -525,19 +734,10 @@ class _MangaReaderScreenState extends ConsumerState<MangaReaderScreen> {
       fit: BoxFit.contain,
       headers: headers,
       cache: true,
-      mode: ExtendedImageMode.gesture,
-      initGestureConfigHandler: (state) {
-        return GestureConfig(
-          minScale: 1.0,
-          animationMinScale: 0.8,
-          maxScale: 3.0,
-          animationMaxScale: 3.5,
-          speed: 1.0,
-          inertialSpeed: 100.0,
-          initialScale: 1.0,
-          inPageView: inPageView,
-        );
-      },
+      mode: inPageView ? ExtendedImageMode.gesture : ExtendedImageMode.none,
+      extendedImageGestureKey: gestureKey,
+      onDoubleTap: inPageView ? _onPageDoubleTap : null,
+      initGestureConfigHandler: (state) => _pageGestureConfig(pageIndex),
       loadStateChanged: (state) {
         if (state.extendedImageLoadState == LoadState.loading) {
           return inPageView
@@ -695,7 +895,7 @@ class _MangaReaderScreenState extends ConsumerState<MangaReaderScreen> {
     _applyInitialSubPageOffset();
     final initialIndex = (widget.args.initialPage + 1).clamp(0, readerState.items.isEmpty ? 0 : readerState.items.length - 1);
 
-    return ScrollablePositionedList.builder(
+    final list = ScrollablePositionedList.builder(
       itemScrollController: _itemScrollController,
       scrollOffsetController: _scrollOffsetController,
       itemPositionsListener: _itemPositionsListener,
@@ -713,6 +913,53 @@ class _MangaReaderScreenState extends ConsumerState<MangaReaderScreen> {
         }
         return const SizedBox.shrink();
       },
+    );
+
+    return LayoutBuilder(
+      builder: (context, constraints) => Listener(
+        behavior: HitTestBehavior.opaque,
+        onPointerDown: _onWebtoonPointerDown,
+        onPointerMove: _onWebtoonPointerMove,
+        onPointerUp: _onWebtoonPointerEnd,
+        onPointerCancel: _onWebtoonPointerEnd,
+        child: ValueListenableBuilder<Matrix4>(
+          valueListenable: _webtoonTransform,
+          child: list,
+          builder: (context, transform, child) {
+            final scale = transform.getMaxScaleOnAxis();
+            return GestureDetector(
+              onHorizontalDragUpdate: scale > _minZoom
+                  ? (details) {
+                      if (_webtoonPointers.length != 1) return;
+                      final current = _webtoonTransform.value;
+                      _webtoonTransform.value = Matrix4.copy(current)
+                        ..setTranslationRaw(
+                          (current.entry(0, 3) + details.delta.dx)
+                              .clamp(constraints.maxWidth * (1 - scale), 0.0),
+                          0.0,
+                          0.0,
+                        );
+                    }
+                  : null,
+              child: ClipRect(
+                child: Transform(
+                  key: const ValueKey('webtoonZoom'),
+                  alignment: Alignment.topLeft,
+                  transform: transform,
+                  // Keep the visible list viewport full-height after scaling.
+                  // Vertical drags and progress remain owned by the list.
+                  child: OverflowBox(
+                    alignment: Alignment.topLeft,
+                    minHeight: constraints.maxHeight / scale,
+                    maxHeight: constraints.maxHeight / scale,
+                    child: child,
+                  ),
+                ),
+              ),
+            );
+          },
+        ),
+      ),
     );
   }
 
@@ -743,7 +990,12 @@ class _MangaReaderScreenState extends ConsumerState<MangaReaderScreen> {
       itemBuilder: (context, index) {
         if (index < pages.length) {
           final page = pages[index];
-          return _buildPageItem(page, headers, inPageView: true);
+          return _buildPageItem(
+            page,
+            headers,
+            inPageView: true,
+            pageIndex: index,
+          );
         }
         return Center(
           child: Container(
