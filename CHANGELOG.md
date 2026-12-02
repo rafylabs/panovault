@@ -2,6 +2,13 @@
 
 All notable changes to Panovault will be documented in this file.
 
+## [v1.4.8] - 2026-11-29
+### Kontrol Zoom Reader
+- Tambahkan tombol zoom in/out pada reader untuk membaca panel kecil, di mode paged maupun webtoon.
+- Reset zoom saat mode reader, halaman, atau chapter berubah.
+- Tambahkan widget test untuk kontrol zoom.
+- Sinkronkan versi aplikasi dan updater ke 1.4.8.
+
 ## [v1.4.7] - 2026-11-26
 ### Pembaruan Background dan History
 - Tambahkan pengecekan chapter latar belakang melalui WorkManager Android dan BGTaskScheduler iOS. Target interval 30 menit mengikuti keputusan OS, bukan jadwal pasti.
